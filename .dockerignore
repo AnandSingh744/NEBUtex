@@ -1,0 +1,13 @@
+# Never copy secrets, personal documents or local clutter into the image.
+.env
+.streamlit/secrets.toml
+.git/
+.github/
+.venv/
+data/
+models/
+eval/runs/
+eval/.llm_cache.json
+**/__pycache__/
+.pytest_cache/
+.DS_Store

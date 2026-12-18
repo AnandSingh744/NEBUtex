@@ -30,6 +30,14 @@ LLM_API_KEY=<your key>          # never commit this
 
 For a public app, also set `APP_PASSWORD` (web page) and `API_KEY` (REST API, `X-API-Key` header).
 
+Check the setup any time with `python -m research_agent.doctor`.
+
+## Run with Docker
+
+```bash
+docker compose up --build     # web app, API and PostgreSQL; uses Ollama on your computer
+```
+
 ## Tests
 
 ```bash

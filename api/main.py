@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
-from research_agent import config, llm_client
+from research_agent import config, llm_client, monitoring
 from research_agent.auth import check_api_key
 from research_agent.db import DatabaseError
 from research_agent.embedder import embed_query
@@ -41,6 +41,8 @@ async def lifespan(app: FastAPI):
     # so individual requests don't pay that cost.
     app.state.store = get_store()
     embed_query("warm-up")
+    if config.DATABASE_URL:
+        monitoring.start()
     yield
     # (Code after `yield` would run at shutdown; nothing to clean up yet.)
 

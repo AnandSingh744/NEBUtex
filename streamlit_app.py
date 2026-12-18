@@ -27,7 +27,7 @@ except FileNotFoundError:
     pass
 
 from research_agent import config, llm_client  # noqa: E402  (must come after the secrets are loaded)
-from research_agent import auth, guardrails  # noqa: E402
+from research_agent import auth, guardrails, monitoring  # noqa: E402
 from research_agent.agent import AgentStep, run_agent  # noqa: E402
 from research_agent.chat_store import ChatStore  # noqa: E402
 from research_agent.conversation import condense_question  # noqa: E402
@@ -143,6 +143,8 @@ except DatabaseError as e:
     st.error(f"{e} Reload the page to try again.")
     st.stop()
 chats = get_chat_store()
+if chats:
+    monitoring.start()
 if "messages" not in st.session_state:
     st.session_state.messages = []      # {"role", "content", and for answers: "status", "citations"}
     st.session_state.loaded_id = None   # which saved conversation `messages` came from
@@ -210,7 +212,7 @@ with st.sidebar:
         st.rerun()  # redraw so the library list includes the new documents
 
     st.divider()
-    workspace = st.radio("Workspace", ["Chat", "Summarize", "Compare", "Contradictions", "Report"], horizontal=True)
+    workspace = st.radio("Workspace", ["Chat", "Summarize", "Compare", "Contradictions", "Report", "Monitor"], horizontal=True)
     scope = st.selectbox("Search in", [ALL_DOCUMENTS, *docs])
     k = st.slider("Passages per question", min_value=1, max_value=10, value=config.RAG_TOP_K)
     research_mode = st.toggle("🌐 Research mode", help="An agent searches your documents, then arXiv and "
@@ -284,6 +286,39 @@ def show_workflow(name: str, names: list[str]) -> None:
         st.error(str(e))
 
 
+def show_monitor() -> None:
+    """How the app has been doing: speed, outcomes, token use and failures."""
+    if not chats:
+        st.info("Monitoring needs a database.")
+        return
+    hours = st.radio("Period", [24, 24 * 7, 24 * 30], format_func=lambda h: f"Last {h // 24} day{'s' if h > 24 else ''}",
+                     horizontal=True)
+    try:
+        data = monitoring.summary(hours)
+    except DatabaseError as e:
+        st.error(str(e))
+        return
+    if not data["steps"] and not data["failures"]:
+        st.info("Nothing recorded in this period yet.")
+        return
+    st.subheader("Speed")
+    st.dataframe(data["steps"], hide_index=True, column_config={
+        "step": "Step", "count": "Runs", "failed": "Failed", "typical_s": "Typical (seconds)",
+        "slow_5pct_s": "Slowest 5% take at least (seconds)"})
+    st.subheader("Answers")
+    st.dataframe([{"Outcome": k, "Count": n} for k, n in data["answers"].items()], hide_index=True)
+    st.caption(f"Tokens used: {data['input_tokens']:,} read, {data['output_tokens']:,} written")
+    st.subheader("Failures")
+    if data["failures"]:
+        st.dataframe(data["failures"], hide_index=True)
+        st.caption("Search the app's logs for the request id to see the details.")
+    else:
+        st.caption("None.")
+
+
+if workspace == "Monitor":
+    show_monitor()
+    st.stop()
 if workspace != "Chat":
     show_workflow(workspace, list(docs))
     st.stop()

@@ -73,6 +73,18 @@ MIGRATIONS: list[tuple[int, str, str]] = [
         -- GIN index: word -> chunks containing it (like the index at the back of a book).
         CREATE INDEX chunks_tsv_idx ON chunks USING gin (tsv);
     """),
+    (4, "usage events for monitoring", """
+        CREATE TABLE usage_events (
+            id          BIGSERIAL PRIMARY KEY,
+            at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+            request_id  TEXT NOT NULL,
+            event       TEXT NOT NULL,          -- 'llm call', 'retrieval', 'answer' or an error
+            ok          BOOLEAN NOT NULL,
+            ms          INTEGER,
+            fields      JSONB NOT NULL          -- sizes and outcomes; never questions or answers
+        );
+        CREATE INDEX usage_events_at_idx ON usage_events (at);
+    """),
 ]
 
 # Any fixed number works; it just has to be the same everywhere. See init_db().

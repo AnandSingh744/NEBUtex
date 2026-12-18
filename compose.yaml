@@ -1,0 +1,39 @@
+# The whole system on one machine:  docker compose up --build
+# Web app: http://localhost:8501   API docs: http://localhost:8000/docs
+# Uses its own local PostgreSQL, and Ollama running on the host computer.
+
+x-app: &app
+  build: .
+  environment:
+    DATABASE_URL: postgresql://nebutex:nebutex@db:5432/nebutex
+    LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+    LLM_API_KEY: ${LLM_API_KEY:-}
+    OLLAMA_HOST: http://host.docker.internal:11434
+    APP_PASSWORD: ${APP_PASSWORD:-}
+    API_KEY: ${API_KEY:-}
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  depends_on:
+    db: {condition: service_healthy}
+
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    # Only reachable by the other containers (no published port), so a simple password is fine.
+    environment: {POSTGRES_USER: nebutex, POSTGRES_PASSWORD: nebutex, POSTGRES_DB: nebutex}
+    volumes: ["db:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nebutex"]
+      interval: 3s
+      retries: 20
+
+  web:
+    <<: *app
+    ports: ["127.0.0.1:8501:8501"]
+
+  api:
+    <<: *app
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000
+    ports: ["127.0.0.1:8000:8000"]
+
+volumes:
+  db:

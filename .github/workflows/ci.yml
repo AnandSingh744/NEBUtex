@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push: {branches: [main]}
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env: {POSTGRES_USER: test, POSTGRES_PASSWORD: test, POSTGRES_DB: test}
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U test" --health-interval 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13", cache: pip, cache-dependency-path: requirements*.txt}
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+        env: {TEST_DATABASE_URL: "postgresql://test:test@localhost:5432/test"}
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with: {context: ., load: true, tags: nebutex, cache-from: type=gha, cache-to: "type=gha,mode=max"}
+      - name: Both front doors start, without internet access
+        run: |
+          docker image ls nebutex
+          docker network create --internal offline
+          docker run -d --name web --network offline nebutex
+          docker run -d --name api --network offline nebutex uvicorn api.main:app --host 0.0.0.0
+          check() {
+            for _ in $(seq 60); do
+              docker exec "$1" python -c "import urllib.request; print(urllib.request.urlopen('$2').read().decode())" 2>/dev/null && return
+              sleep 1
+            done
+            docker logs "$1"; exit 1
+          }
+          check web http://localhost:8501/_stcore/health
+          check api http://localhost:8000/health
+          test "$(docker exec web whoami)" = app
