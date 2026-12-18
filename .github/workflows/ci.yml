@@ -47,3 +47,12 @@ jobs:
           check web http://localhost:8501/_stcore/health
           check api http://localhost:8000/health
           test "$(docker exec web whoami)" = app
+      - name: The compose setup starts and uses its own PostgreSQL
+        run: |
+          docker compose up -d --no-build
+          for _ in $(seq 60); do
+            curl -sf http://localhost:8000/health && curl -sf http://localhost:8501/_stcore/health && break
+            sleep 1
+          done
+          docker compose exec -T api python -m research_agent.doctor | tee doctor.txt || true
+          grep -q PostgresStore doctor.txt || { docker compose logs; exit 1; }

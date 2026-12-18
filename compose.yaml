@@ -4,6 +4,7 @@
 
 x-app: &app
   build: .
+  image: nebutex
   environment:
     DATABASE_URL: postgresql://nebutex:nebutex@db:5432/nebutex
     LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
