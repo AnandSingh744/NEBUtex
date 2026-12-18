@@ -9,6 +9,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
 
 import psycopg
 from pgvector.psycopg import register_vector
@@ -159,7 +160,7 @@ def get_pool() -> ConnectionPool:
     health-checked before it's handed out, because Neon closes idle connections when it scales
     to zero; a dead one is silently replaced instead of crashing the next query.
 
-    Use:  with get_pool().connection() as conn: ...   (commits at the end, rolls back on error)
+    Queries should use connection() below, which also reports failures as DatabaseError.
     """
     global _pool
     with _pool_lock:  # two threads arriving at once must not create two pools
@@ -185,6 +186,20 @@ def get_pool() -> ConnectionPool:
             _pool = pool
             atexit.register(pool.close)  # stop the pool's background threads cleanly when the program exits
     return _pool
+
+
+@contextmanager
+def connection():
+    """Borrow a connection:  with connection() as conn: ...   (commits at the end, rolls back on error)
+
+    A lost or unreachable database becomes a DatabaseError that is safe to show the user.
+    """
+    try:
+        with get_pool().connection() as conn:
+            yield conn
+    except psycopg.OperationalError as e:  # includes PoolTimeout
+        logger.warning("database unavailable: %s", _safe_error(e))
+        raise DatabaseError("The database isn't responding right now. Please try again in a moment.") from e
 
 
 if __name__ == "__main__":

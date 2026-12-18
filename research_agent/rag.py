@@ -6,14 +6,19 @@ Usage:
 """
 
 import argparse
+import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from research_agent import config
+from research_agent.guardrails import looks_like_injection, neutralize_source, strip_images, unsupported_numbers
 from research_agent.llm_client import LLMError, LLMResponse, chat
+from research_agent.observability import log_event, timed
 from research_agent.prompts import NOT_FOUND_MESSAGE, RAG_SYSTEM_PROMPT
 from research_agent.retriever import SearchResult, StoreRetriever
 from research_agent.store import get_store
+
+logger = logging.getLogger(__name__)
 
 # Our sources are labelled [S1], [S2], ... so they can't be confused with a paper's own
 # reference numbers like [12]. Matches [S1], [S2, S3] or [S2,S3]; [S1][S4] is two matches.
@@ -32,6 +37,7 @@ class RAGAnswer:
     cited: list[int]              # valid source numbers the answer cites
     invalid_citations: list[int]  # cited [S<n>] labels that match no source (made up)
     llm: LLMResponse              # token counts and timings
+    warnings: list[str] = field(default_factory=list)  # guardrail findings to show with the answer
 
     @property
     def status(self) -> str:
@@ -58,7 +64,7 @@ def select_sources(results: list[SearchResult], max_chars: int = config.RAG_MAX_
 
 def build_rag_messages(question: str, sources: list[SearchResult]) -> list[dict]:
     """System rules first, numbered sources in the middle, the question last."""
-    blocks = [f"[S{i}] {r.citation}\n{r.chunk.text}" for i, r in enumerate(sources, start=1)]
+    blocks = [f"[S{i}] {r.citation}\n{neutralize_source(r.chunk.text)}" for i, r in enumerate(sources, start=1)]
     user_message = (
         "<sources>\n" + "\n\n".join(blocks) + "\n</sources>\n\n"
         f"Question: {question}"
@@ -96,19 +102,40 @@ def answer(
 
     `source` limits retrieval to one document (file name).
     """
-    sources = select_sources(retriever.search(question, k=k, source=source))
+    with timed(logger, "retrieval", k=k) as fields:
+        sources = select_sources(retriever.search(question, k=k, source=source))
+        fields["passages"] = len(sources)
     messages = build_rag_messages(question, sources)
     response = chat(messages, on_token=on_token, temperature=temperature)
-    text = normalize_citations(response.text)
+    text = strip_images(normalize_citations(response.text))
     cited, invalid = parse_citations(text, len(sources))
-    return RAGAnswer(
+    result = RAGAnswer(
         question=question,
         text=text,
         sources=sources,
         cited=cited,
         invalid_citations=invalid,
         llm=response,
+        warnings=source_warnings(
+            text, question, cited=[f"{sources[n - 1].citation} {sources[n - 1].chunk.text}" for n in cited],
+            shown={s.citation: s.chunk.text for s in sources}),
     )
+    log_event(logger, "answer", status=result.status, cited=len(cited), invalid_citations=len(invalid),
+              warnings=len(result.warnings))
+    return result
+
+
+def source_warnings(text: str, question: str, cited: list[str], shown: dict[str, str]) -> list[str]:
+    """Guardrail checks of an answer against its sources, as messages for the user."""
+    warnings = []
+    numbers = unsupported_numbers(text, cited, question) if cited else []
+    if numbers:
+        warnings.append(f"Check these numbers, they aren't in the cited passages: {', '.join(numbers)}")
+    suspicious = [name for name, body in shown.items() if looks_like_injection(body)]
+    if suspicious:
+        warnings.append("These passages contain text that looks like instructions to an AI, so read the answer "
+                        f"with care: {', '.join(suspicious)}")
+    return warnings
 
 
 if __name__ == "__main__":

@@ -6,21 +6,30 @@ Then open http://localhost:8000/docs for interactive documentation.
 """
 
 import json
+import logging
 import queue
 import threading
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
 from research_agent import config, llm_client
+from research_agent.auth import check_api_key
+from research_agent.db import DatabaseError
 from research_agent.embedder import embed_query
+from research_agent.guardrails import MAX_QUESTION_CHARS, question_limiter
 from research_agent.llm_client import LLMError
+from research_agent.observability import keep_request_id, new_request_id, setup_logging, timed
 from research_agent.rag import RAGAnswer, answer
 from research_agent.retriever import StoreRetriever
 from research_agent.uploads import UploadError, add_uploaded_pdf
 from research_agent.store import get_store
+
+setup_logging()
+logger = logging.getLogger(__name__)
 
 # How each kind of rejected upload is reported over HTTP.
 UPLOAD_ERROR_STATUS = {"invalid_name": 400, "empty": 400, "not_pdf": 415, "too_large": 413, "unreadable": 422}
@@ -42,6 +51,31 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    """Give each request an id, log it, and turn any unexpected crash into a clean 500."""
+    request_id = new_request_id()
+    try:
+        with timed(logger, "request", method=request.method, path=request.url.path) as fields:
+            response = await call_next(request)
+            fields["status"] = response.status_code
+    except Exception:
+        logger.exception("unhandled error")
+        response = JSONResponse({"detail": f"Something went wrong on our side (request {request_id})."}, status_code=500)
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+@app.exception_handler(DatabaseError)
+def database_unavailable(request: Request, error: DatabaseError) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=503)
+
+
+def require_api_key(key: str | None = Depends(APIKeyHeader(name="X-API-Key", auto_error=False))) -> None:
+    if not check_api_key(key):
+        raise HTTPException(status_code=401, detail="Missing or wrong API key (X-API-Key header).")
 
 
 # Response models: describe the exact shape of each JSON response. FastAPI uses them to
@@ -83,7 +117,7 @@ def health() -> HealthResponse:
     )
 
 
-@app.get("/documents", response_model=list[DocumentInfo])
+@app.get("/documents", response_model=list[DocumentInfo], dependencies=[Depends(require_api_key)])
 def documents() -> list[DocumentInfo]:
     """All ingested documents."""
     return [
@@ -92,7 +126,7 @@ def documents() -> list[DocumentInfo]:
     ]
 
 
-@app.post("/documents", response_model=UploadResult, status_code=201)
+@app.post("/documents", response_model=UploadResult, status_code=201, dependencies=[Depends(require_api_key)])
 def upload_document(response: Response, file: UploadFile = File(...)) -> UploadResult:
     """Upload a PDF and add it to the searchable documents.
 
@@ -108,7 +142,7 @@ def upload_document(response: Response, file: UploadFile = File(...)) -> UploadR
 
 
 class AskRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=2000)
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     k: int = Field(default=config.RAG_TOP_K, ge=1, le=20, description="passages to retrieve")
     source: str | None = Field(default=None, description="only search this document (file name)")
 
@@ -126,6 +160,7 @@ class AskResponse(BaseModel):
     status: str                    # answered | partial | not_found | unsupported
     citations: list[Citation]
     invalid_citations: list[str]   # labels in the answer that match no source
+    warnings: list[str]            # guardrail findings, e.g. numbers missing from the cited passages
     input_tokens: int
     output_tokens: int
     seconds: float
@@ -137,6 +172,10 @@ def _check_ask_request(req: AskRequest) -> None:
         raise HTTPException(status_code=400, detail="No documents yet. Upload a PDF first (POST /documents).")
     if req.source is not None and req.source not in app.state.store.list_documents():
         raise HTTPException(status_code=404, detail=f"No document named {req.source!r}.")
+    wait = question_limiter.try_acquire()
+    if wait:
+        raise HTTPException(status_code=429, detail=f"Too many questions. Try again in {wait} seconds.",
+                            headers={"Retry-After": str(wait)})
 
 
 def _to_ask_response(result: RAGAnswer) -> AskResponse:
@@ -149,13 +188,14 @@ def _to_ask_response(result: RAGAnswer) -> AskResponse:
             for n, s in result.cited_sources()
         ],
         invalid_citations=[f"S{n}" for n in result.invalid_citations],
+        warnings=result.warnings,
         input_tokens=result.llm.input_tokens,
         output_tokens=result.llm.output_tokens,
         seconds=round(result.llm.total_seconds, 2),
     )
 
 
-@app.post("/ask", response_model=AskResponse)
+@app.post("/ask", response_model=AskResponse, dependencies=[Depends(require_api_key)])
 def ask(req: AskRequest) -> AskResponse:
     """Answer a question from the documents, with citations. Returns when the full answer is ready."""
     _check_ask_request(req)
@@ -171,7 +211,7 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
-@app.post("/ask/stream")
+@app.post("/ask/stream", dependencies=[Depends(require_api_key)])
 def ask_stream(req: AskRequest) -> StreamingResponse:
     """Like /ask, but streams the answer as Server-Sent Events:
     `token` events with pieces of text, then one `done` event with the full result
@@ -187,13 +227,16 @@ def ask_stream(req: AskRequest) -> StreamingResponse:
                 on_token=lambda piece: events.put(("token", {"text": piece})),
             )
             events.put(("done", _to_ask_response(result).model_dump()))
-        except LLMError as e:
+        except (LLMError, DatabaseError) as e:
             # The 200 status was already sent when streaming began, so report the failure as an event.
             events.put(("error", {"detail": str(e)}))
+        except Exception:
+            logger.exception("streaming answer failed")
+            events.put(("error", {"detail": "Something went wrong while answering."}))
         finally:
             events.put(None)  # tells the response that the stream is over
 
-    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=keep_request_id(worker), daemon=True).start()
 
     def stream():
         while (item := events.get()) is not None:

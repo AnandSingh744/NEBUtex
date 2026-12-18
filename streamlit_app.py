@@ -27,6 +27,7 @@ except FileNotFoundError:
     pass
 
 from research_agent import config, llm_client  # noqa: E402  (must come after the secrets are loaded)
+from research_agent import auth, guardrails  # noqa: E402
 from research_agent.agent import AgentStep, run_agent  # noqa: E402
 from research_agent.chat_store import ChatStore  # noqa: E402
 from research_agent.conversation import condense_question  # noqa: E402
@@ -35,6 +36,7 @@ from research_agent.workflows import compare_documents, find_contradictions, sum
 from research_agent.db import DatabaseError  # noqa: E402
 from research_agent.embedder import embed_query  # noqa: E402
 from research_agent.llm_client import LLMError  # noqa: E402
+from research_agent.observability import new_request_id, setup_logging  # noqa: E402
 from research_agent.rag import answer  # noqa: E402
 from research_agent.retriever import StoreRetriever  # noqa: E402
 from research_agent.uploads import UploadError, add_uploaded_pdf  # noqa: E402
@@ -47,7 +49,38 @@ STATUS_NOTES = {
     "unsupported": ("warning", "This answer cites no sources, so it may not come from your documents."),
 }
 
+SERVICE_ERRORS = (LLMError, DatabaseError)  # expected failures, with messages safe to show
+
 st.set_page_config(page_title="Research Agent", page_icon="📚", layout="wide")
+setup_logging()
+
+
+def require_login() -> None:
+    """Stop here until the visitor enters the password (if one is set). Lasts until the tab is refreshed."""
+    if not config.APP_PASSWORD or st.session_state.get("logged_in"):
+        return
+    st.title("📚 Research Agent")
+    with st.form("login"):
+        password = st.text_input("Password", type="password")
+        if st.form_submit_button("Log in", type="primary"):
+            ok, message = auth.check_password(password)
+            if ok:
+                st.session_state.logged_in = True
+                st.rerun()
+            st.error(message)
+    st.stop()
+
+
+def allow_question() -> bool:
+    """Count one question or workflow against the per-minute limit; explain if it's used up."""
+    new_request_id()
+    wait = guardrails.question_limiter.try_acquire()
+    if wait:
+        st.warning(f"Too many questions in the last minute. Try again in {wait} seconds.")
+    return not wait
+
+
+require_login()  # before anything loads: no password, no documents, chats or LLM calls
 
 
 @st.cache_resource(show_spinner="Loading your library and the embedding model...")
@@ -76,7 +109,8 @@ def llm_status() -> tuple[bool, str]:
 
 def show_markdown(text: str, target=st) -> None:
     # Streamlit treats $...$ as math; escape dollar signs so prices etc. display normally.
-    target.markdown(text.replace("$", "\\$"))
+    # strip_images: loading an image address written by the model could leak data (see guardrails).
+    target.markdown(guardrails.strip_images(text).replace("$", "\\$"))
 
 
 def show_assistant_message(msg: dict) -> None:
@@ -84,6 +118,8 @@ def show_assistant_message(msg: dict) -> None:
     if msg["status"] in STATUS_NOTES:
         kind, note = STATUS_NOTES[msg["status"]]
         getattr(st, kind)(note)
+    for warning in msg.get("warnings", []):
+        st.warning(warning)
     for c in msg["citations"]:
         where = f"{c['source']}, p. {c['page']}" if c.get("page") else c["source"]  # web results have no page
         with st.expander(f"[{c['label']}] {where}"):
@@ -101,7 +137,11 @@ def open_conversation(conversation_id: str | None) -> None:
     st.rerun()
 
 
-store = load_store()
+try:
+    store = load_store()
+except DatabaseError as e:
+    st.error(f"{e} Reload the page to try again.")
+    st.stop()
 chats = get_chat_store()
 if "messages" not in st.session_state:
     st.session_state.messages = []      # {"role", "content", and for answers: "status", "citations"}
@@ -119,6 +159,12 @@ if chats and current_id != st.session_state.loaded_id:
 
 # ---------- Sidebar: conversations, library, upload, settings ----------
 with st.sidebar:
+    if config.APP_PASSWORD:
+        if st.button("Log out", use_container_width=True):
+            st.session_state.clear()
+            st.rerun()
+    elif config.LLM_PROVIDER != "ollama":  # running with a hosted LLM, so probably public
+        st.warning("No password is set: anyone with this link can use the app. Add APP_PASSWORD to its secrets.")
     st.header("💬 Conversations")
     if st.button("➕ New chat", use_container_width=True):
         st.session_state.messages = []
@@ -156,7 +202,7 @@ with st.sidebar:
             with st.spinner(f"Processing {f.name}..."):
                 try:
                     result = add_uploaded_pdf(f.name, f, store)
-                except UploadError as e:
+                except (UploadError, DatabaseError) as e:
                     st.session_state.notices.append(("error", f"{f.name}: {e}"))
                 else:
                     verb = "already in the library" if result.status == "unchanged" else f"added ({result.num_chunks} passages)"
@@ -189,7 +235,7 @@ def show_workflow(name: str, names: list[str]) -> None:
     try:
         if name == "Summarize":
             doc = st.selectbox("Document", names)
-            if st.button("Summarize", type="primary"):
+            if st.button("Summarize", type="primary") and allow_question():
                 with st.spinner("Summarising each part of the paper, then combining (map-reduce)..."):
                     st.session_state[f"summary:{doc}"] = summarize_document(doc, store)
             if f"summary:{doc}" in st.session_state:
@@ -200,7 +246,7 @@ def show_workflow(name: str, names: list[str]) -> None:
                 return
             a = st.selectbox("Paper A", names, index=0)
             b = st.selectbox("Paper B", [n for n in names if n != a])
-            if st.button("Compare", type="primary"):
+            if st.button("Compare", type="primary") and allow_question():
                 with st.spinner("Retrieving passages from both papers for each aspect..."):
                     st.session_state["comparison"] = (a, b, compare_documents(a, b, store))
             if st.session_state.get("comparison", (None, None))[:2] == (a, b):
@@ -211,7 +257,7 @@ def show_workflow(name: str, names: list[str]) -> None:
                         st.caption("  ·  ".join(f"[{label}] {cite}" for label, cite in row["sources"].items()))
         elif name == "Report":
             topic = st.text_input("Report topic", placeholder="e.g. How does retrieval-augmented generation work?")
-            if st.button("Write report", type="primary") and topic:
+            if st.button("Write report", type="primary") and topic and allow_question():
                 with st.status("Planning sub-questions...", expanded=True) as progress:
                     def on_step(node: str, update: dict) -> None:
                         if node == "plan":
@@ -227,14 +273,14 @@ def show_workflow(name: str, names: list[str]) -> None:
         else:
             topic = st.text_input("Topic to check across papers", placeholder="e.g. Wikipedia corpus used and number of passages")
             chosen = st.multiselect("Papers", names, default=names)
-            if st.button("Find agreements and contradictions", type="primary") and topic and len(chosen) >= 2:
+            if st.button("Find agreements and contradictions", type="primary") and topic and len(chosen) >= 2 and allow_question():
                 with st.spinner("Comparing claims across papers..."):
                     st.session_state["contradictions"] = find_contradictions(topic, chosen, store)
             for pair in st.session_state.get("contradictions", []):
                 kind, label = VERDICT_STYLE[pair["verdict"]]
                 getattr(st, kind)(f"**{label}**\n\n**A:** {pair['claim_a']}  *({pair['citation_a']})*\n\n"
                                   f"**B:** {pair['claim_b']}  *({pair['citation_b']})*\n\n{pair.get('explanation', '')}")
-    except LLMError as e:
+    except SERVICE_ERRORS as e:
         st.error(str(e))
 
 
@@ -264,7 +310,7 @@ def answer_with_rag(question: str) -> dict:
         with st.spinner("Searching your documents..."):
             result = answer(question, StoreRetriever(store), k=k,
                             source=None if scope == ALL_DOCUMENTS else scope, on_token=on_token)
-    except LLMError as e:
+    except SERVICE_ERRORS as e:
         placeholder.error(str(e))
         st.session_state.messages.pop()  # forget the unanswered question
         st.stop()
@@ -273,6 +319,7 @@ def answer_with_rag(question: str) -> dict:
         "role": "assistant", "content": result.text, "status": result.status,
         "citations": [{"label": f"S{n}", "source": s.chunk.source, "page": s.chunk.page_number, "text": s.chunk.text}
                       for n, s in result.cited_sources()],
+        "warnings": result.warnings,
     }
 
 
@@ -285,7 +332,7 @@ def answer_with_agent(question: str) -> dict:
 
         try:
             res = run_agent(question, store, on_step=on_step)
-        except LLMError as e:
+        except SERVICE_ERRORS as e:
             progress.update(label="Failed", state="error")
             st.error(str(e))
             st.session_state.messages.pop()
@@ -299,12 +346,20 @@ def answer_with_agent(question: str) -> dict:
         is_doc = src["kind"] == "document"
         citations.append({"label": label, "source": src["source"] if is_doc else src["title"],
                           "page": src["page"] if is_doc else None, "url": src["url"], "text": src["text"]})
-    return {"role": "assistant", "content": res.text, "status": res.status, "citations": citations}
+    return {"role": "assistant", "content": res.text, "status": res.status, "citations": citations,
+            "warnings": res.warnings}
 
 
 if question := st.chat_input("Ask a question about your documents"):
     if store.count() == 0:
         st.warning("Add a PDF to the library first.")
+        st.stop()
+    try:
+        question = guardrails.check_question(question)
+    except guardrails.GuardrailError as e:
+        st.warning(str(e))
+        st.stop()
+    if not allow_question():
         st.stop()
 
     history = list(st.session_state.messages)  # earlier turns, for follow-up questions

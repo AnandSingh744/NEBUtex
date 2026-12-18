@@ -22,6 +22,7 @@ import ollama
 import openai
 
 from research_agent import config
+from research_agent.observability import timed
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +175,7 @@ def chat(
             if on_token:
                 on_token(response.text)  # streaming callers still receive the text
             return response
-        response = _chat_with_retries(messages, model, on_token, temperature, max_tokens, tools, json_mode)
+        response = _logged_chat(messages, model, on_token, temperature, max_tokens, tools, json_mode)
         global _unsaved
         with _cache_lock:
             _cache[key] = asdict(response)
@@ -183,7 +184,15 @@ def chat(
         if save_now:
             save_cache()
         return response
-    return _chat_with_retries(messages, model, on_token, temperature, max_tokens, tools, json_mode)
+    return _logged_chat(messages, model, on_token, temperature, max_tokens, tools, json_mode)
+
+
+def _logged_chat(messages: list[dict], model: str, *args) -> LLMResponse:
+    with timed(logger, "llm call", model=model) as fields:
+        response = _chat_with_retries(messages, model, *args)
+        fields.update(input_tokens=response.input_tokens, output_tokens=response.output_tokens,
+                      truncated=response.truncated, tool_calls=len(response.tool_calls))
+    return response
 
 
 def _chat_with_retries(

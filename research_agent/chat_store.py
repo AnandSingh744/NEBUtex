@@ -8,28 +8,28 @@ import uuid
 
 from psycopg.types.json import Jsonb
 
-from research_agent.db import get_pool
+from research_agent.db import connection, get_pool
 
 TITLE_LENGTH = 60  # conversation titles come from the first question, shortened to this
 
 
 class ChatStore:
     def __init__(self):
-        self._pool = get_pool()
+        get_pool()  # connect now, so a wrong DATABASE_URL shows up at start-up
 
     def create_conversation(self, first_question: str) -> str:
         """Start a conversation titled after its first question. Returns its id."""
         title = " ".join(first_question.split())
         if len(title) > TITLE_LENGTH:
             title = title[: TITLE_LENGTH - 1].rstrip() + "…"
-        with self._pool.connection() as conn:
+        with connection() as conn:
             return str(conn.execute(
                 "INSERT INTO conversations (title) VALUES (%s) RETURNING id", (title,)
             ).fetchone()[0])
 
     def list_conversations(self, limit: int = 30) -> list[dict]:
         """Most recently active first."""
-        with self._pool.connection() as conn:
+        with connection() as conn:
             rows = conn.execute(
                 "SELECT id, title, updated_at FROM conversations ORDER BY updated_at DESC LIMIT %s", (limit,)
             ).fetchall()
@@ -40,7 +40,7 @@ class ChatStore:
         status: str | None = None, citations: list[dict] | None = None,
     ) -> None:
         """Save one message and mark the conversation as just active, together (one transaction)."""
-        with self._pool.connection() as conn, conn.transaction():
+        with connection() as conn, conn.transaction():
             conn.execute(
                 "INSERT INTO messages (conversation_id, role, content, status, citations) VALUES (%s, %s, %s, %s, %s)",
                 (conversation_id, role, content, status, Jsonb(citations or [])),
@@ -51,7 +51,7 @@ class ChatStore:
         """All messages of a conversation, oldest first. Empty if the id is unknown or malformed."""
         if not _is_uuid(conversation_id):
             return []  # e.g. a hand-edited URL; don't send garbage to the database
-        with self._pool.connection() as conn:
+        with connection() as conn:
             rows = conn.execute(
                 "SELECT role, content, status, citations FROM messages WHERE conversation_id = %s ORDER BY id",
                 (conversation_id,),
@@ -61,7 +61,7 @@ class ChatStore:
     def delete_conversation(self, conversation_id: str) -> None:
         """Delete a conversation; its messages go with it (ON DELETE CASCADE)."""
         if _is_uuid(conversation_id):
-            with self._pool.connection() as conn:
+            with connection() as conn:
                 conn.execute("DELETE FROM conversations WHERE id = %s", (conversation_id,))
 
 

@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from research_agent import config
 from research_agent.llm_client import chat
+from research_agent.observability import keep_request_id
 from research_agent.retriever import StoreRetriever
 from research_agent.store import DocumentStore, get_store
 
@@ -102,7 +103,7 @@ def summarize_document(name: str, store: DocumentStore | None = None) -> str:
         return _ask(MAP_PROMPT.format(name=name, text=text), max_tokens=400)
 
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        partials = list(pool.map(summarize_group, groups))
+        partials = list(pool.map(keep_request_id(summarize_group), groups))
     # reduce
     return _ask(REDUCE_PROMPT.format(name=name, partials="\n\n".join(partials)), max_tokens=800)
 
@@ -128,7 +129,7 @@ def compare_documents(a: str, b: str, store: DocumentStore | None = None, k: int
                 "sources": {label: sources[label].citation for label in cited if label in sources}}
 
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        return list(pool.map(compare_aspect, COMPARE_ASPECTS.items()))
+        return list(pool.map(keep_request_id(compare_aspect), COMPARE_ASPECTS.items()))
 
 
 def find_contradictions(topic: str, documents: list[str] | None = None, store: DocumentStore | None = None,

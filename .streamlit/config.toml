@@ -5,3 +5,7 @@ maxUploadSize = 50
 [browser]
 # Don't send anonymous usage statistics to Streamlit.
 gatherUsageStats = false
+
+[client]
+# Unexpected errors: visitors see a generic message; the details go to the logs.
+showErrorDetails = "none"

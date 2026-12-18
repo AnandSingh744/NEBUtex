@@ -14,9 +14,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from research_agent import config, tools
+from research_agent.guardrails import neutralize_source, strip_images
 from research_agent.llm_client import LLMError, ToolCall, chat
 from research_agent.prompts import NOT_FOUND_MESSAGE
-from research_agent.rag import is_not_found
+from research_agent.rag import is_not_found, source_warnings
 from research_agent.store import DocumentStore, get_store
 
 MAX_STEPS = 4  # tool rounds before the agent must answer with what it has
@@ -68,6 +69,13 @@ class AgentResult:
         return [label for label in dict.fromkeys(LABEL.findall(self.text)) if label not in self.sources]
 
     @property
+    def warnings(self) -> list[str]:
+        """Guardrail findings to show with the answer."""
+        return source_warnings(self.text, self.question,
+                               cited=[f"{self.sources[c]['title']} {self.sources[c]['text']}" for c in self.cited],
+                               shown={s["title"]: s["text"] for s in self.sources.values()})
+
+    @property
     def status(self) -> str:
         if is_not_found(self.text):
             return "partial" if self.cited else "not_found"
@@ -107,7 +115,7 @@ def run_agent(question: str, store: DocumentStore | None = None, max_steps: int 
             reply = chat(messages, tools=tools.TOOL_SPECS)
             result.llm_calls += 1
             if not reply.tool_calls:
-                result.text = _with_citations(reply.text, messages, result)
+                result.text = strip_images(_with_citations(reply.text, messages, result))
                 return result
             calls = reply.tool_calls
             messages.append({"role": "assistant", "content": reply.text,
@@ -124,7 +132,7 @@ def run_agent(question: str, store: DocumentStore | None = None, max_steps: int 
                     label = ("D" if item["kind"] == "document" else "W") + str(counters[item["kind"]])
                     result.sources[label] = item
                     step.labels.append(label)
-                    blocks.append(f"[{label}] {item['title']}\n{item['text']}")
+                    blocks.append(f"[{label}] {item['title']}\n{neutralize_source(item['text'])}")
                 content = "\n\n".join(blocks) or "No results."
             except (httpx_errors() + (ValueError, KeyError)) as e:
                 step.error = str(e)
@@ -137,7 +145,7 @@ def run_agent(question: str, store: DocumentStore | None = None, max_steps: int 
     # Step limit reached: ask for a final answer from what has been found, with no more tools.
     result.hit_step_limit = True
     messages.append({"role": "user", "content": "Stop searching now and answer from the results above, with citations."})
-    result.text = _with_citations(chat(messages).text, messages, result)
+    result.text = strip_images(_with_citations(chat(messages).text, messages, result))
     result.llm_calls += 1
     return result
 

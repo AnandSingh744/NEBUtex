@@ -88,5 +88,11 @@ QUERY_PLANNING = os.getenv("QUERY_PLANNING", "0") == "1"
 RERANK_MODEL = os.getenv("RERANK_MODEL", "Xenova/ms-marco-MiniLM-L-12-v2")  # 0.12 GB; BAAI/bge-reranker-base is better but 1 GB
 RAG_MAX_CONTEXT_CHARS = int(os.getenv("RAG_MAX_CONTEXT_CHARS", "12000"))
 
+# Access control (secrets: set in .env or app secrets, never in code). Empty = no check.
+APP_PASSWORD = os.getenv("APP_PASSWORD", "")  # web page
+API_KEY = os.getenv("API_KEY", "")            # REST API, sent as the X-API-Key header
+# Questions and workflows allowed per minute, for everyone together (protects the free LLM quota).
+QUESTIONS_PER_MINUTE = int(os.getenv("QUESTIONS_PER_MINUTE", "10"))
+
 # Largest PDF the API accepts.
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "50"))

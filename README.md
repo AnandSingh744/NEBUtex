@@ -28,6 +28,15 @@ LLM_PROVIDER=openai_compatible
 LLM_API_KEY=<your key>          # never commit this
 ```
 
+For a public app, also set `APP_PASSWORD` (web page) and `API_KEY` (REST API, `X-API-Key` header).
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest          # offline, a few seconds
+```
+
 ## Layout
 
 - `research_agent/` – the engine: PDF loading, cleaning, chunking, embeddings, vector store, retrieval, RAG

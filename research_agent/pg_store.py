@@ -15,7 +15,7 @@ import numpy as np
 from psycopg.types.json import Jsonb
 
 from research_agent.chunker import Chunk
-from research_agent.db import get_pool
+from research_agent.db import connection, get_pool
 
 # One row per document, with its chunk count. LEFT JOIN keeps documents that have no chunks.
 _DOCUMENT_INFO = """
@@ -26,7 +26,7 @@ _DOCUMENT_INFO = """
 
 class PostgresStore:
     def __init__(self):
-        self._pool = get_pool()
+        get_pool()  # connect now, so a wrong DATABASE_URL shows up at start-up
 
     def save_document(
         self, name: str, sha256: str, num_pages: int, settings: dict,
@@ -35,7 +35,7 @@ class PostgresStore:
         """Save (or replace) a document and all its chunks in ONE transaction: all or nothing."""
         if len(chunks) != len(vectors):
             raise ValueError(f"{len(chunks)} chunks but {len(vectors)} vectors")
-        with self._pool.connection() as conn, conn.transaction():
+        with connection() as conn, conn.transaction():
             # Upsert: insert the document, or update it if one with this name already exists.
             document_id = conn.execute(
                 """
@@ -64,19 +64,19 @@ class PostgresStore:
                 )
 
     def get_document(self, name: str) -> dict | None:
-        with self._pool.connection() as conn:
+        with connection() as conn:
             row = conn.execute(_DOCUMENT_INFO + " WHERE d.name = %s GROUP BY d.id", (name,)).fetchone()
         return _to_info(row)[1] if row else None
 
     def list_documents(self) -> dict[str, dict]:
         """name -> info, in the same shape as the old manifest entries."""
-        with self._pool.connection() as conn:
+        with connection() as conn:
             rows = conn.execute(_DOCUMENT_INFO + " GROUP BY d.id ORDER BY d.id").fetchall()
         return dict(_to_info(row) for row in rows)
 
     def count(self, source: str | None = None) -> int:
         """Number of chunks, overall or for one document."""
-        with self._pool.connection() as conn:
+        with connection() as conn:
             if source is None:
                 return conn.execute("SELECT count(*) FROM chunks").fetchone()[0]
             return conn.execute(
@@ -94,7 +94,7 @@ class PostgresStore:
             LIMIT %(k)s
         """
         params = {"q": query_vector, "k": k, "source": source}
-        with self._pool.connection() as conn, conn.transaction():
+        with connection() as conn, conn.transaction():
             if source is None:
                 rows = conn.execute(sql.format(where=""), params).fetchall()
             else:
@@ -119,13 +119,13 @@ class PostgresStore:
             ORDER BY score DESC
             LIMIT %(k)s
         """.format(source_filter="AND d.name = %(source)s" if source else "")
-        with self._pool.connection() as conn:
+        with connection() as conn:
             rows = conn.execute(sql, {"query": query, "k": k, "source": source}).fetchall()
         return [(Chunk(chunk_id=r[0], source=r[1], page_number=r[2], text=r[3]), float(r[4])) for r in rows]
 
     def document_chunks(self, name: str) -> list[Chunk]:
         """All chunks of one document, in reading order."""
-        with self._pool.connection() as conn:
+        with connection() as conn:
             rows = conn.execute(
                 "SELECT c.id, d.name, c.page_number, c.text FROM chunks c JOIN documents d ON d.id = c.document_id "
                 "WHERE d.name = %s ORDER BY c.chunk_index", (name,)).fetchall()
@@ -133,7 +133,7 @@ class PostgresStore:
 
     def load_corpus(self) -> tuple[list[Chunk], np.ndarray]:
         """Every chunk with its vector, in document then chunk order. Used by the exact-search baseline."""
-        with self._pool.connection() as conn:
+        with connection() as conn:
             rows = conn.execute("""
                 SELECT c.id, d.name, c.page_number, c.text, c.embedding
                 FROM chunks c JOIN documents d ON d.id = c.document_id
@@ -146,7 +146,7 @@ class PostgresStore:
 
     def delete_document(self, name: str) -> bool:
         """Delete a document; its chunks go with it (ON DELETE CASCADE). False if it didn't exist."""
-        with self._pool.connection() as conn:
+        with connection() as conn:
             return conn.execute("DELETE FROM documents WHERE name = %s", (name,)).rowcount > 0
 
 
